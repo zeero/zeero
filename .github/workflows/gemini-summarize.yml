@@ -18,9 +18,11 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-    env:
-      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Cache Ollama model
         uses: actions/cache@v5
         with:
@@ -30,58 +32,37 @@ jobs:
       - name: Setup Ollama
         uses: ai-action/setup-ollama@v2
 
-      - name: Run model without thinking
-        id: answer
+      - name: Prepare local Ollama
+        run: |
+          if ! curl -fsS --max-time 2 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
+            ollama serve >"$RUNNER_TEMP/ollama.log" 2>&1 &
+          fi
+          for attempt in {1..20}; do
+            if curl -fsS --max-time 2 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
+              ollama show gemma4:e4b >/dev/null 2>&1 || ollama pull gemma4:e4b
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Local Ollama did not start" >&2
+          exit 1
+
+      - name: Summarize newsletter
         env:
-          # 入力はテンプレート展開ではなく環境変数経由で渡す（コマンドインジェクション対策）
           TITLE: ${{ inputs.title }}
           MESSAGE: ${{ inputs.message }}
-        run: |
-          # 静的なプロンプト本文。入力値は含めず、後段で環境変数から安全に連結する
-          PROMPT="$(cat <<'PROMPT_EOF'
-          あなたは要約アシスタントです。
-          この処理は自動実行しているためユーザへの確認は不要です。
-          以下のメッセージを日本語に要約して、Slackの#generalチャンネルに投稿してください。
-
-          以下の手順で処理してください：
-          1. メッセージをSlack用の見やすい形式で要約してください：
-
-             :mailbox: *[タイトル]*
-
-             [2-3文で内容をまとめた詳細な要約]
-
-             *主要なリンク:*
-             • <実際のURL|リンクテキスト> - 簡潔な説明
-             • <実際のURL|リンクテキスト> - 簡潔な説明
-             • <実際のURL|リンクテキスト> - 簡潔な説明 (必要に応じて)
-
-          2. 要約をSlackに投稿するためのテキストとして出力してください。
-
-          注意事項：
-          - Slackの絵文字（:memo:など）とマークダウン記法（*太字*など）を使用してください
-          - 主要なリンクは <URL|リンクテキスト> の形式でSlackのリンク形式を使用してください
-          - メッセージ内に実際のURLが含まれている場合は、それを抽出して使用してください
-          - 見やすさを重視し、適切な改行と区切り線を使用してください
-          PROMPT_EOF
-          )"
-          PROMPT="${PROMPT}
-
-          タイトル: ${TITLE}
-          メッセージ: ${MESSAGE}"
-
-          RESPONSE="$(ollama run gemma4:e4b "$PROMPT" --think=false)"
-
-          # 固定デリミタはモデル出力に同じ行が混ざると壊れるため、毎回ランダムなデリミタを使う
-          DELIM="EOF_$(openssl rand -hex 8)"
-          {
-            echo "response<<${DELIM}"
-            echo "$RESPONSE"
-            echo "${DELIM}"
-          } >> "$GITHUB_OUTPUT"
+        run: python3 .github/scripts/newsletter_summary.py "$RUNNER_TEMP/newsletter-slack.json"
 
       - name: Post to Slack
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
         run: |
-          curl -s -X POST -H "Authorization: Bearer $SLACK_BOT_TOKEN" \
-               -H "Content-Type: application/json" \
-               -d "$(jq -n --arg text "${{ steps.answer.outputs.response }}" --arg channel "#magazine" '{channel: $channel, text: $text}')" \
-               https://slack.com/api/chat.postMessage
+          RESULT="$(curl --fail-with-body --silent --show-error --max-time 30 \
+            -H "Authorization: Bearer $SLACK_BOT_TOKEN" \
+            -H "Content-Type: application/json; charset=utf-8" \
+            --data-binary @"$RUNNER_TEMP/newsletter-slack.json" \
+            https://slack.com/api/chat.postMessage)"
+          if ! jq -e '.ok == true' >/dev/null <<<"$RESULT"; then
+            echo "Slack rejected the newsletter summary" >&2
+            exit 1
+          fi
